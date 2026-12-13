@@ -1,16 +1,60 @@
 use crate::error::{QssError, Result};
+use crate::fs_atomic::{StorageLockGuard, atomic_write_str, read_bounded_utf8};
+use crate::import_export::{
+    ImportMode, apply_import_to_config, export_config_to_file, export_single_preset_to_file,
+    inspect_import_file,
+};
 use crate::layout;
-use crate::model::{ModeSpec, MonitorId, Placement, Position, Resolution, Topology};
+use crate::model::{
+    DisplayOrientation, ModeSpec, MonitorId, Placement, Position, Resolution, Topology,
+};
 use crate::preset::{AppConfig, Preset, default_config_path};
 use crate::win32::ccd;
+pub use crate::win32::ccd::ApplyReport;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use windows::Win32::Foundation::LUID;
+
+const MAX_STATE_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SavedRuntimeState {
     previous_primary: Option<MonitorId>,
     last_applied_preset: Option<String>,
+}
+
+/// Complete live hardware display snapshot (topology, primary `(0, 0)`, Hz, HDR, DPI scale, orientation, clone)
+/// used by the 15-second GUI confirmation modal and the 8-second System Tray safety Undo pill.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplaySnapshot {
+    pub topology: Topology,
+    pub previous_preset_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdrAction {
+    On,
+    Off,
+    Toggle,
+}
+
+impl FromStr for HdrAction {
+    type Err = QssError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "enable" => Ok(Self::On),
+            "off" | "false" | "0" | "disable" => Ok(Self::Off),
+            "toggle" => Ok(Self::Toggle),
+            _ => Err(QssError::InvalidFormat {
+                field: "hdr action",
+                value: s.to_string(),
+                expected: "'on', 'off', or 'toggle'",
+            }),
+        }
+    }
 }
 
 fn state_file_path() -> Option<PathBuf> {
@@ -24,7 +68,8 @@ fn load_saved_state() -> SavedRuntimeState {
     let Some(path) = state_file_path() else {
         return SavedRuntimeState::default();
     };
-    fs::read_to_string(path)
+    let _lock = StorageLockGuard::acquire(1_500);
+    read_bounded_utf8(&path, MAX_STATE_BYTES)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
@@ -34,13 +79,14 @@ fn update_saved_state(f: impl FnOnce(&mut SavedRuntimeState)) {
     let Some(path) = state_file_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut state = load_saved_state();
+    let _lock = StorageLockGuard::acquire(1_500);
+    let mut state = read_bounded_utf8(&path, MAX_STATE_BYTES)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     f(&mut state);
     if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let _ = fs::write(path, json);
+        let _ = atomic_write_str(&path, &json);
     }
 }
 
@@ -54,6 +100,42 @@ fn resolve_config(custom_path: Option<&Path>) -> Result<(AppConfig, PathBuf)> {
 /// Reads the current hardware display topology without making any system changes.
 pub fn list_topology() -> Result<Topology> {
     ccd::query_topology()
+}
+
+/// Captures a full revert snapshot of the current Windows display setup.
+pub fn capture_display_snapshot(cfg: Option<&AppConfig>) -> Result<DisplaySnapshot> {
+    let topology = ccd::query_topology()?;
+    let previous_preset_name = cfg.and_then(|c| {
+        c.presets
+            .iter()
+            .find(|(_, p)| p.matches_topology(&topology))
+            .map(|(name, _)| name.clone())
+    });
+    Ok(DisplaySnapshot {
+        topology,
+        previous_preset_name,
+    })
+}
+
+/// Atomically restores a previously captured `DisplaySnapshot` (topology, Hz, HDR, DPI, rotation).
+pub fn restore_display_snapshot(snapshot: &DisplaySnapshot) -> Result<ApplyReport> {
+    let report = ccd::apply_topology(&snapshot.topology, false)?;
+    if let Some(ref name) = snapshot.previous_preset_name {
+        update_saved_state(|s| s.last_applied_preset = Some(name.clone()));
+    }
+    Ok(report)
+}
+
+/// Applies an in-memory `Preset` directly (used by GUI "Test on my screens" before saving).
+pub fn apply_preset_direct(
+    preset_name: &str,
+    preset: &Preset,
+    allow_missing: bool,
+    dry_run: bool,
+) -> Result<ApplyReport> {
+    let mut topology = ccd::query_topology()?;
+    layout::stage_preset(&mut topology, preset_name, preset, allow_missing)?;
+    ccd::apply_topology(&topology, dry_run)
 }
 
 // ============================================================================
@@ -249,8 +331,96 @@ pub fn monitor_set_primary(selector: &str, dry_run: bool) -> Result<String> {
     Ok(target.display_label())
 }
 
+/// Enables, disables, or toggles HDR on an active HDR-capable display.
+pub fn monitor_set_hdr(selector: &str, action: HdrAction, dry_run: bool) -> Result<(String, bool)> {
+    let topology = ccd::query_topology()?;
+    let target = topology.resolve_monitor(selector)?;
+
+    if !target.hdr_supported {
+        return Err(QssError::HdrNotSupported(target.display_label()));
+    }
+    if !target.is_active {
+        return Err(QssError::MonitorNotFound(format!(
+            "{} is currently disabled — enable it before toggling HDR",
+            target.display_label()
+        )));
+    }
+
+    let desired = match action {
+        HdrAction::On => true,
+        HdrAction::Off => false,
+        HdrAction::Toggle => !target.hdr_enabled,
+    };
+
+    if !dry_run && desired != target.hdr_enabled {
+        let adapter_id = LUID {
+            LowPart: target.ccd_key.adapter_low,
+            HighPart: target.ccd_key.adapter_high,
+        };
+        ccd::set_target_hdr_state(adapter_id, target.ccd_key.target_id, desired)?;
+    }
+
+    Ok((target.display_label(), desired))
+}
+
+/// Sets the per-monitor DPI scaling percentage (`100`..`500`) on an active display immediately.
+pub fn monitor_set_scale(
+    selector: &str,
+    scale_percent: u32,
+    dry_run: bool,
+) -> Result<(String, u32)> {
+    if !(100..=500).contains(&scale_percent) {
+        return Err(QssError::InvalidFormat {
+            field: "scale percent",
+            value: scale_percent.to_string(),
+            expected: "percentage between 100 and 500 (e.g. 100, 125, 150, 200)",
+        });
+    }
+
+    let topology = ccd::query_topology()?;
+    let target = topology.resolve_monitor(selector)?;
+    let Some(source_id) = target.ccd_source_id else {
+        return Err(QssError::MonitorNotFound(format!(
+            "{} is currently disabled — enable it before changing DPI scale",
+            target.display_label()
+        )));
+    };
+
+    if !dry_run {
+        let adapter_id = LUID {
+            LowPart: target.ccd_key.adapter_low,
+            HighPart: target.ccd_key.adapter_high,
+        };
+        ccd::set_source_dpi_scale(adapter_id, source_id, scale_percent)?;
+    }
+
+    Ok((target.display_label(), scale_percent))
+}
+
+/// Rotates an active display (`0°`, `90°`, `180°`, `270°`).
+pub fn monitor_set_orientation(
+    selector: &str,
+    orientation: DisplayOrientation,
+    dry_run: bool,
+) -> Result<(String, DisplayOrientation)> {
+    let mut topology = ccd::query_topology()?;
+    let target = topology.resolve_monitor(selector)?.clone();
+    if !target.is_active {
+        return Err(QssError::MonitorNotFound(format!(
+            "{} is currently disabled — enable it before changing orientation",
+            target.display_label()
+        )));
+    }
+
+    if let Some(m) = topology.find_by_key_mut(target.ccd_key) {
+        m.orientation = orientation;
+    }
+    ccd::apply_topology(&topology, dry_run)?;
+    Ok((target.display_label(), orientation))
+}
+
 // ============================================================================
-// Preset Operations
+// Preset & Config Import/Export Operations
 // ============================================================================
 
 pub fn preset_config_path(custom_path: Option<&Path>) -> Result<PathBuf> {
@@ -264,11 +434,40 @@ pub fn preset_load_all(custom_path: Option<&Path>) -> Result<(AppConfig, PathBuf
     resolve_config(custom_path)
 }
 
+/// Inserts or updates an arbitrary `Preset` under `name` (used by `qss-gui`).
+pub fn preset_upsert(
+    custom_path: Option<&Path>,
+    old_name_to_remove: Option<&str>,
+    name: &str,
+    preset: Preset,
+) -> Result<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(QssError::InvalidFormat {
+            field: "preset name",
+            value: name.to_string(),
+            expected: "non-empty preset identifier",
+        });
+    }
+    if !preset.monitors.iter().any(|m| m.enabled) {
+        return Err(QssError::NoActiveDisplays);
+    }
+
+    let (mut cfg, path) = resolve_config(custom_path)?;
+    if let Some(old_name) = old_name_to_remove
+        && old_name != trimmed
+    {
+        cfg.presets.remove(old_name);
+    }
+    cfg.presets.insert(trimmed.to_string(), preset);
+    cfg.save_to(&path)?;
+    Ok(path)
+}
+
 /// Captures the live hardware topology and saves it under `name` in `config.toml`.
 pub fn preset_save(
     custom_path: Option<&Path>,
     name: &str,
-    description: Option<String>,
     hotkey: Option<String>,
 ) -> Result<(PathBuf, Preset)> {
     let trimmed = name.trim();
@@ -283,12 +482,12 @@ pub fn preset_save(
     let topology = ccd::query_topology()?;
     let (mut cfg, path) = resolve_config(custom_path)?;
 
-    // Preserve existing description/hotkey if overwriting and none was explicitly supplied
     let existing = cfg.presets.get(trimmed);
-    let final_desc = description.or_else(|| existing.and_then(|p| p.description.clone()));
     let final_hotkey = hotkey.or_else(|| existing.and_then(|p| p.hotkey.clone()));
+    let existing_in_cycle = existing.is_some_and(|p| p.in_cycle);
 
-    let preset = Preset::from_topology(&topology, final_desc, final_hotkey);
+    let mut preset = Preset::from_topology(&topology, final_hotkey);
+    preset.in_cycle = existing_in_cycle;
     cfg.presets.insert(trimmed.to_string(), preset.clone());
     cfg.save_to(&path)?;
 
@@ -303,7 +502,7 @@ pub fn preset_apply(
     name: &str,
     allow_missing: bool,
     dry_run: bool,
-) -> Result<Preset> {
+) -> Result<(Preset, ApplyReport)> {
     let (cfg, _) = resolve_config(custom_path)?;
     let preset = cfg
         .presets
@@ -313,33 +512,38 @@ pub fn preset_apply(
 
     let mut topology = ccd::query_topology()?;
     layout::stage_preset(&mut topology, name, &preset, allow_missing)?;
-    ccd::apply_topology(&topology, dry_run)?;
+    let report = ccd::apply_topology(&topology, dry_run)?;
 
     if !dry_run {
         update_saved_state(|s| s.last_applied_preset = Some(name.to_string()));
     }
 
-    Ok(preset)
+    Ok((preset, report))
 }
 
-/// Cycles through `preset_names` in order: detects which preset in the list is currently active
-/// (matching live topology first, falling back to `last_applied_preset`), and applies the next one.
+/// Cycles through `preset_names` in order (or if `preset_names` is empty, uses `cfg.cycle_preset_names()`).
 pub fn preset_cycle(
     custom_path: Option<&Path>,
     preset_names: &[String],
     allow_missing: bool,
     dry_run: bool,
-) -> Result<(String, Preset)> {
-    if preset_names.is_empty() {
+) -> Result<(String, Preset, ApplyReport)> {
+    let (cfg, _) = resolve_config(custom_path)?;
+    let effective_names: Vec<String> = if preset_names.is_empty() {
+        cfg.cycle_preset_names()
+    } else {
+        preset_names.to_vec()
+    };
+
+    if effective_names.len() < 2 {
         return Err(QssError::InvalidFormat {
             field: "preset list",
-            value: String::new(),
-            expected: "at least two preset names to cycle through",
+            value: effective_names.join(", "),
+            expected: "at least two presets to cycle through",
         });
     }
 
-    let (cfg, _) = resolve_config(custom_path)?;
-    for name in preset_names {
+    for name in &effective_names {
         if !cfg.presets.contains_key(name) {
             return Err(QssError::PresetNotFound(name.clone()));
         }
@@ -348,8 +552,7 @@ pub fn preset_cycle(
     let live_topology = ccd::query_topology()?;
     let saved = load_saved_state();
 
-    // 1. Check if live topology matches one of the presets in the cycle list
-    let current_idx = preset_names
+    let current_idx = effective_names
         .iter()
         .position(|name| {
             cfg.presets
@@ -357,21 +560,20 @@ pub fn preset_cycle(
                 .is_some_and(|p| p.matches_topology(&live_topology))
         })
         .or_else(|| {
-            // 2. Fallback to last applied preset recorded in runtime state
             saved
                 .last_applied_preset
                 .as_ref()
-                .and_then(|last| preset_names.iter().position(|n| n == last))
+                .and_then(|last| effective_names.iter().position(|n| n == last))
         });
 
     let next_idx = match current_idx {
-        Some(idx) => (idx + 1) % preset_names.len(),
+        Some(idx) => (idx + 1) % effective_names.len(),
         None => 0,
     };
 
-    let target_name = preset_names[next_idx].clone();
-    let applied = preset_apply(custom_path, &target_name, allow_missing, dry_run)?;
-    Ok((target_name, applied))
+    let target_name = effective_names[next_idx].clone();
+    let (applied, report) = preset_apply(custom_path, &target_name, allow_missing, dry_run)?;
+    Ok((target_name, applied, report))
 }
 
 /// Deletes `name` from `config.toml`.
@@ -382,4 +584,38 @@ pub fn preset_delete(custom_path: Option<&Path>, name: &str) -> Result<PathBuf> 
     }
     cfg.save_to(&path)?;
     Ok(path)
+}
+
+/// Exports the full `AppConfig` (or a single named preset) to `dest_path`.
+pub fn config_export(
+    custom_path: Option<&Path>,
+    dest_path: &Path,
+    single_preset: Option<&str>,
+) -> Result<()> {
+    let (cfg, _) = resolve_config(custom_path)?;
+    if let Some(name) = single_preset {
+        let preset = cfg
+            .presets
+            .get(name)
+            .ok_or_else(|| QssError::PresetNotFound(name.to_string()))?;
+        export_single_preset_to_file(name, preset, dest_path)
+    } else {
+        export_config_to_file(&cfg, dest_path)
+    }
+}
+
+/// Imports presets from `source_path` into `config.toml` using `Merge` or `Replace` and optional ID remappings.
+pub fn config_import(
+    custom_path: Option<&Path>,
+    source_path: &Path,
+    mode: ImportMode,
+    remap_table: &BTreeMap<String, String>,
+) -> Result<(PathBuf, usize)> {
+    let (mut cfg, cfg_path) = resolve_config(custom_path)?;
+    let live_monitors = list_topology().map(|t| t.monitors).unwrap_or_default();
+    let preview = inspect_import_file(source_path, &live_monitors)?;
+    let imported_count = preview.imported_config.presets.len();
+    apply_import_to_config(&mut cfg, &preview, mode, remap_table, &live_monitors);
+    cfg.save_to(&cfg_path)?;
+    Ok((cfg_path, imported_count))
 }

@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
+/// Standard Windows DPI scale percentages supported by CCD source DPI scaling.
+pub const STANDARD_DPI_SCALES: [u32; 12] =
+    [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
 /// Stable hardware identifier extracted from EDID and Windows CCD target info.
 /// Persists reliably across reboots and `\\.\DISPLAYx` renumbering.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -46,7 +50,7 @@ impl MonitorId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Resolution {
     pub width: u32,
     pub height: u32,
@@ -56,11 +60,95 @@ impl Resolution {
     pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
     }
+
+    pub const fn swapped(self) -> Self {
+        Self {
+            width: self.height,
+            height: self.width,
+        }
+    }
 }
 
 impl fmt::Display for Resolution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}x{}", self.width, self.height)
+    }
+}
+
+/// Display rotation / orientation (`0°`, `90°`, `180°`, `270°`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayOrientation {
+    #[default]
+    Landscape,
+    Portrait,
+    LandscapeFlipped,
+    PortraitFlipped,
+}
+
+impl DisplayOrientation {
+    pub const ALL: [Self; 4] = [
+        Self::Landscape,
+        Self::Portrait,
+        Self::LandscapeFlipped,
+        Self::PortraitFlipped,
+    ];
+
+    pub const fn degrees(self) -> u16 {
+        match self {
+            Self::Landscape => 0,
+            Self::Portrait => 90,
+            Self::LandscapeFlipped => 180,
+            Self::PortraitFlipped => 270,
+        }
+    }
+
+    pub const fn from_degrees(deg: u16) -> Option<Self> {
+        match deg {
+            0 => Some(Self::Landscape),
+            90 => Some(Self::Portrait),
+            180 => Some(Self::LandscapeFlipped),
+            270 => Some(Self::PortraitFlipped),
+            _ => None,
+        }
+    }
+
+    pub const fn is_portrait(self) -> bool {
+        matches!(self, Self::Portrait | Self::PortraitFlipped)
+    }
+
+    /// Converts a canonical panel resolution (e.g. `2560x1440`) into the effective
+    /// desktop bounding-box dimensions (`1440x2560` when rotated 90° or 270°).
+    pub const fn apply_to_resolution(self, panel_res: Resolution) -> Resolution {
+        if self.is_portrait() {
+            panel_res.swapped()
+        } else {
+            panel_res
+        }
+    }
+}
+
+impl fmt::Display for DisplayOrientation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}°", self.degrees())
+    }
+}
+
+impl FromStr for DisplayOrientation {
+    type Err = QssError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().trim_end_matches('°') {
+            "0" | "landscape" => Ok(Self::Landscape),
+            "90" | "portrait" => Ok(Self::Portrait),
+            "180" | "landscape_flipped" | "landscapeflipped" => Ok(Self::LandscapeFlipped),
+            "270" | "portrait_flipped" | "portraitflipped" => Ok(Self::PortraitFlipped),
+            _ => Err(QssError::InvalidFormat {
+                field: "orientation",
+                value: s.to_string(),
+                expected: "0, 90, 180, 270 (or landscape / portrait / landscape_flipped / portrait_flipped)",
+            }),
+        }
     }
 }
 
@@ -209,11 +297,19 @@ pub struct DisplayMode {
 }
 
 /// Runtime CCD adapter + target identifier used to match a monitor back to Windows CCD paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AdapterTargetKey {
     pub adapter_low: u32,
     pub adapter_high: i32,
     pub target_id: u32,
+}
+
+fn default_scale_100() -> u32 {
+    100
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,13 +320,31 @@ pub struct MonitorInfo {
     pub output_technology: String,
     pub is_active: bool,
     pub is_primary: bool,
+    #[serde(default = "default_true")]
+    pub is_connected: bool,
     pub position: Position,
+    /// Canonical (unrotated) panel resolution.
     pub current_resolution: Option<Resolution>,
     pub preferred_resolution: Option<Resolution>,
     /// Desired or currently active vertical refresh rate in Hz.
     pub current_refresh_hz: Option<u32>,
     pub preferred_refresh_hz: Option<u32>,
     pub supported_modes: Vec<DisplayMode>,
+    #[serde(default)]
+    pub orientation: DisplayOrientation,
+    #[serde(default)]
+    pub hdr_supported: bool,
+    #[serde(default)]
+    pub hdr_enabled: bool,
+    #[serde(default = "default_scale_100")]
+    pub scale_percent: u32,
+    #[serde(default = "default_scale_100")]
+    pub recommended_scale_percent: u32,
+    #[serde(default)]
+    pub supported_scales: Vec<u32>,
+    /// When duplicating another display, holds the master monitor's `short_id()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_of: Option<String>,
     pub ccd_key: AdapterTargetKey,
     pub ccd_source_id: Option<u32>,
 }
@@ -244,8 +358,24 @@ impl MonitorInfo {
         }
     }
 
+    /// Short connector tag suitable for compact UI badges (`DP`, `HDMI`, `USB-C`, `eDP`).
+    pub fn short_connector(&self) -> &str {
+        match self.output_technology.as_str() {
+            "DisplayPort" => "DP",
+            "USB-C DP" => "USB-C",
+            other => other,
+        }
+    }
+
+    /// Canonical unrotated resolution (`2560x1440`).
     pub fn effective_resolution(&self) -> Option<Resolution> {
         self.current_resolution.or(self.preferred_resolution)
+    }
+
+    /// Effective desktop dimensions accounting for `orientation` (`1440x2560` when rotated 90°/270°).
+    pub fn desktop_resolution(&self) -> Option<Resolution> {
+        self.effective_resolution()
+            .map(|res| self.orientation.apply_to_resolution(res))
     }
 
     pub fn effective_refresh_hz(&self) -> Option<u32> {
@@ -266,6 +396,65 @@ impl MonitorInfo {
                 }
             })
     }
+
+    /// Distinct supported canonical resolutions sorted from largest to smallest.
+    pub fn unique_resolutions(&self) -> Vec<Resolution> {
+        let mut list: Vec<Resolution> = Vec::new();
+        for m in &self.supported_modes {
+            let r = Resolution::new(m.width, m.height);
+            if !list.contains(&r) {
+                list.push(r);
+            }
+        }
+        if let Some(pref) = self.preferred_resolution
+            && !list.contains(&pref)
+        {
+            list.push(pref);
+        }
+        if let Some(curr) = self.current_resolution
+            && !list.contains(&curr)
+        {
+            list.push(curr);
+        }
+        list.sort_by_key(|a| std::cmp::Reverse((a.width, a.height)));
+        list
+    }
+
+    /// Distinct refresh rates supported at `res`, sorted descending (highest Hz first).
+    pub fn refresh_rates_for(&self, res: Resolution) -> Vec<u32> {
+        let mut rates: Vec<u32> = self
+            .supported_modes
+            .iter()
+            .filter(|m| m.width == res.width && m.height == res.height)
+            .map(|m| m.refresh_hz)
+            .collect();
+        if self.preferred_resolution == Some(res)
+            && let Some(hz) = self.preferred_refresh_hz
+            && !rates.contains(&hz)
+        {
+            rates.push(hz);
+        }
+        if self.current_resolution == Some(res)
+            && let Some(hz) = self.current_refresh_hz
+            && !rates.contains(&hz)
+        {
+            rates.push(hz);
+        }
+        if rates.is_empty() {
+            rates.push(60);
+        }
+        rates.sort_unstable_by(|a, b| b.cmp(a));
+        rates.dedup();
+        rates
+    }
+
+    pub fn available_scales(&self) -> Vec<u32> {
+        if self.supported_scales.is_empty() {
+            vec![100, 125, 150, 175, 200, 225, 250]
+        } else {
+            self.supported_scales.clone()
+        }
+    }
 }
 
 impl fmt::Display for MonitorInfo {
@@ -273,23 +462,40 @@ impl fmt::Display for MonitorInfo {
         let gdi = self.gdi_device_name.as_deref().unwrap_or("detached");
         let status = if self.is_active { "Active" } else { "Disabled" };
         let primary = if self.is_primary { " [PRIMARY]" } else { "" };
+        let hdr = if self.is_active && self.hdr_enabled {
+            " [HDR]"
+        } else if self.hdr_supported {
+            " [HDR-ready]"
+        } else {
+            ""
+        };
+        let clone = self
+            .clone_of
+            .as_deref()
+            .map(|src| format!(" [CLONE:{src}]"))
+            .unwrap_or_default();
         let res = self
-            .effective_resolution()
+            .desktop_resolution()
             .map(|r| r.to_string())
             .unwrap_or_else(|| "?x?".to_string());
         let hz = self
             .effective_refresh_hz()
             .map(|h| format!(" @ {h}Hz"))
             .unwrap_or_default();
-        let pos = if self.is_active {
-            format!(" pos {}", self.position)
+        let extra = if self.is_active {
+            let rot = if self.orientation != DisplayOrientation::Landscape {
+                format!(" {}", self.orientation)
+            } else {
+                String::new()
+            };
+            format!(" ({}%{rot}) pos {}", self.scale_percent, self.position)
         } else {
             String::new()
         };
 
         write!(
             f,
-            "[{status}]{primary} {} ({}, {gdi}) — {res}{hz}{pos}",
+            "[{status}]{primary}{hdr}{clone} {} ({}, {gdi}) — {res}{hz}{extra}",
             self.display_label(),
             self.output_technology,
         )
@@ -308,6 +514,10 @@ impl Topology {
 
     pub fn find_by_key_mut(&mut self, key: AdapterTargetKey) -> Option<&mut MonitorInfo> {
         self.monitors.iter_mut().find(|m| m.ccd_key == key)
+    }
+
+    pub fn primary_monitor(&self) -> Option<&MonitorInfo> {
+        self.monitors.iter().find(|m| m.is_active && m.is_primary)
     }
 
     /// Resolves a user-supplied monitor selector against connected displays:

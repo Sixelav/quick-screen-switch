@@ -1,10 +1,12 @@
 use clap::{Parser, Subcommand};
 use qss_core::{
-    DisableMonitorOptions, EnableMonitorOptions, ModeSpec, Placement, ToggleMonitorOptions,
-    ToggleMonitorOutcome, list_topology, monitor_disable, monitor_enable, monitor_set_primary,
-    monitor_toggle, preset_apply, preset_config_path, preset_cycle, preset_delete, preset_load_all,
-    preset_save,
+    DisableMonitorOptions, DisplayOrientation, EnableMonitorOptions, HdrAction, ImportMode,
+    ModeSpec, Placement, QssError, ToggleMonitorOptions, ToggleMonitorOutcome, config_export,
+    config_import, list_topology, monitor_disable, monitor_enable, monitor_set_hdr,
+    monitor_set_orientation, monitor_set_primary, monitor_set_scale, monitor_toggle, preset_apply,
+    preset_config_path, preset_cycle, preset_delete, preset_load_all, preset_save,
 };
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -25,9 +27,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// List all physically connected displays (active and disabled) with their EDID IDs and modes
+    /// List all physically connected displays (active and disabled) with their EDID IDs, HDR, DPI, and modes
     List {
-        /// Display extended EDID metadata, device paths, and supported refresh rates
+        /// Display extended EDID metadata, device paths, HDR, DPI range, and supported refresh rates
         #[arg(short, long)]
         verbose: bool,
 
@@ -42,10 +44,16 @@ enum Commands {
         action: PresetCommand,
     },
 
-    /// Enable, disable, toggle, or set primary on any individual monitor by EDID ID or name
+    /// Enable, disable, toggle, set primary, HDR, DPI scale, or rotate any individual monitor
     Monitor {
         #[command(subcommand)]
         action: MonitorCommand,
+    },
+
+    /// Import or export `.toml` preset configurations
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
     },
 }
 
@@ -65,11 +73,7 @@ enum PresetCommand {
         /// Preset name (e.g. `desk`, `gaming`, `cinema`)
         name: String,
 
-        /// Optional human-readable description
-        #[arg(short, long)]
-        description: Option<String>,
-
-        /// Optional global hotkey binding reserved for Step 2 Tray daemon (e.g. `Ctrl+Alt+F1`)
+        /// Optional global hotkey binding registered by `qss-tray` (e.g. `Ctrl+Alt+1`)
         #[arg(long)]
         hotkey: Option<String>,
     },
@@ -88,10 +92,10 @@ enum PresetCommand {
         dry_run: bool,
     },
 
-    /// Cycle through two or more presets in order (ideal for a single keyboard shortcut)
+    /// Cycle through presets in order (uses presets flagged `in_cycle` if no names are given)
     Cycle {
-        /// Ordered list of preset names to cycle through (e.g. `qss preset cycle desk gaming`)
-        #[arg(required = true, num_args = 2..)]
+        /// Optional ordered list of preset names to cycle through
+        #[arg(num_args = 0..)]
         names: Vec<String>,
 
         /// Ignore enabled monitors in the target preset that are currently unplugged
@@ -186,6 +190,73 @@ enum MonitorCommand {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Enable, disable, or toggle HDR (High Dynamic Range) on an active HDR-capable display
+    Hdr {
+        /// Monitor selector: EDID short ID, name substring, or `DISPLAYx`
+        monitor: String,
+
+        /// HDR state: `on`, `off`, or `toggle` (defaults to `toggle`)
+        #[arg(default_value = "toggle")]
+        state: HdrAction,
+
+        /// Validate without changing hardware HDR state
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Set the per-monitor DPI scaling percentage (`100` to `500`) without signing out
+    Scale {
+        /// Monitor selector: EDID short ID, name substring, or `DISPLAYx`
+        monitor: String,
+
+        /// Scale percentage (e.g. `100`, `125`, `150`, `175`, `200`)
+        percent: u32,
+
+        /// Validate without changing DPI scale
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Rotate an active display (`0`, `90`, `180`, or `270` degrees)
+    Rotate {
+        /// Monitor selector: EDID short ID, name substring, or `DISPLAYx`
+        monitor: String,
+
+        /// Orientation (`0` / `landscape`, `90` / `portrait`, `180`, `270`)
+        orientation: DisplayOrientation,
+
+        /// Validate with the Windows display driver without changing screens
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Export all presets (or a single preset via `--preset`) to a `.toml` file
+    Export {
+        /// Destination `.toml` file path
+        file: PathBuf,
+
+        /// Export only this specific preset name
+        #[arg(long)]
+        preset: Option<String>,
+    },
+
+    /// Import presets from a `.toml` file (merges by default, or replaces with `--replace`)
+    Import {
+        /// Source `.toml` file path
+        file: PathBuf,
+
+        /// Replace all existing presets instead of merging
+        #[arg(long)]
+        replace: bool,
+
+        /// Optional hardware ID remapping pairs (`OLD_ID=NEW_ID`, repeatable)
+        #[arg(long = "remap")]
+        remaps: Vec<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -229,6 +300,21 @@ fn run(cli: Cli) -> qss_core::Result<()> {
                             .unwrap_or_default();
                         println!("      Native Mode  : {pref}{hz}");
                     }
+                    println!(
+                        "      HDR          : {}",
+                        if !mon.hdr_supported {
+                            "Unsupported"
+                        } else if mon.hdr_enabled {
+                            "Supported (ON)"
+                        } else {
+                            "Supported (OFF)"
+                        }
+                    );
+                    println!(
+                        "      DPI Scale    : {}% (Recommended: {}%)",
+                        mon.scale_percent, mon.recommended_scale_percent
+                    );
+                    println!("      Orientation  : {}", mon.orientation);
                     if !mon.supported_modes.is_empty() {
                         let top_modes: Vec<String> = mon
                             .supported_modes
@@ -269,19 +355,15 @@ fn run(cli: Cli) -> qss_core::Result<()> {
                         .as_ref()
                         .is_some_and(|topo| preset.matches_topology(topo));
                     let active_badge = if is_current { " [CURRENT]" } else { "" };
+                    let cycle_badge = if preset.in_cycle { " [CYCLE]" } else { "" };
                     let hotkey = preset
                         .hotkey
                         .as_deref()
                         .map(|hk| format!(" [Hotkey: {hk}]"))
                         .unwrap_or_default();
-                    let desc = preset
-                        .description
-                        .as_deref()
-                        .map(|d| format!(" — {d}"))
-                        .unwrap_or_default();
 
                     println!(
-                        "  • {name}{active_badge}{hotkey} ({active_count}/{total_count} active){desc}"
+                        "  • {name}{active_badge}{cycle_badge}{hotkey} ({active_count}/{total_count} active)"
                     );
                 }
                 Ok(())
@@ -292,40 +374,44 @@ fn run(cli: Cli) -> qss_core::Result<()> {
                 let preset = cfg
                     .presets
                     .get(&name)
-                    .ok_or_else(|| qss_core::QssError::PresetNotFound(name.clone()))?;
+                    .ok_or_else(|| QssError::PresetNotFound(name.clone()))?;
 
                 println!("=== Preset '{name}' ===");
-                if let Some(ref desc) = preset.description {
-                    println!("Description : {desc}");
-                }
                 if let Some(ref hk) = preset.hotkey {
                     println!("Hotkey      : {hk}");
                 }
+                println!("Quick Cycle : {}", preset.in_cycle);
                 for m in &preset.monitors {
                     let state = if m.enabled { "Enabled" } else { "Disabled" };
                     let primary = if m.primary { " [PRIMARY]" } else { "" };
+                    let hdr = match m.hdr {
+                        Some(true) => " [HDR:ON]",
+                        Some(false) => " [HDR:OFF]",
+                        None => "",
+                    };
                     let details = if m.enabled {
                         let res = m
                             .resolution
                             .map(|r| r.to_string())
                             .unwrap_or_else(|| "auto".to_string());
                         let hz = m.refresh_hz.map(|h| format!("@{h}Hz")).unwrap_or_default();
+                        let scale = m
+                            .scale_percent
+                            .map(|s| format!(" {s}%"))
+                            .unwrap_or_default();
+                        let rot = m.orientation.map(|o| format!(" {o}")).unwrap_or_default();
                         let pos = m.position.map(|p| format!(" pos {p}")).unwrap_or_default();
-                        format!(" — {res}{hz}{pos}")
+                        format!(" — {res}{hz}{scale}{rot}{pos}")
                     } else {
                         String::new()
                     };
-                    println!("  [{state}]{primary} {}{details}", m.label());
+                    println!("  [{state}]{primary}{hdr} {}{details}", m.label());
                 }
                 Ok(())
             }
 
-            PresetCommand::Save {
-                name,
-                description,
-                hotkey,
-            } => {
-                let (path, preset) = preset_save(cfg_path, &name, description, hotkey)?;
+            PresetCommand::Save { name, hotkey } => {
+                let (path, preset) = preset_save(cfg_path, &name, hotkey)?;
                 let active_count = preset.monitors.iter().filter(|m| m.enabled).count();
                 println!(
                     "[OK] Saved preset '{name}' ({active_count}/{} monitors active) to {}",
@@ -341,9 +427,12 @@ fn run(cli: Cli) -> qss_core::Result<()> {
                 dry_run,
             } => {
                 let prefix = if dry_run { "[DRY-RUN] " } else { "" };
-                let preset = preset_apply(cfg_path, &name, allow_missing, dry_run)?;
+                let (preset, report) = preset_apply(cfg_path, &name, allow_missing, dry_run)?;
                 let active_count = preset.monitors.iter().filter(|m| m.enabled).count();
                 println!("{prefix}[OK] Applied preset '{name}' ({active_count} active displays)");
+                for warn in &report.warnings {
+                    eprintln!("[WARN] {warn}");
+                }
                 Ok(())
             }
 
@@ -353,11 +442,15 @@ fn run(cli: Cli) -> qss_core::Result<()> {
                 dry_run,
             } => {
                 let prefix = if dry_run { "[DRY-RUN] " } else { "" };
-                let (chosen, preset) = preset_cycle(cfg_path, &names, allow_missing, dry_run)?;
+                let (chosen, preset, report) =
+                    preset_cycle(cfg_path, &names, allow_missing, dry_run)?;
                 let active_count = preset.monitors.iter().filter(|m| m.enabled).count();
                 println!(
                     "{prefix}[OK] Cycled to preset '{chosen}' ({active_count} active displays)"
                 );
+                for warn in &report.warnings {
+                    eprintln!("[WARN] {warn}");
+                }
                 Ok(())
             }
 
@@ -458,6 +551,78 @@ fn run(cli: Cli) -> qss_core::Result<()> {
                 let prefix = if dry_run { "[DRY-RUN] " } else { "" };
                 let label = monitor_set_primary(&monitor, dry_run)?;
                 println!("{prefix}[OK] Set {label} as PRIMARY at (0, 0)");
+                Ok(())
+            }
+
+            MonitorCommand::Hdr {
+                monitor,
+                state,
+                dry_run,
+            } => {
+                let prefix = if dry_run { "[DRY-RUN] " } else { "" };
+                let (label, enabled) = monitor_set_hdr(&monitor, state, dry_run)?;
+                let tag = if enabled { "ON" } else { "OFF" };
+                println!("{prefix}[OK] HDR {tag} on {label}");
+                Ok(())
+            }
+
+            MonitorCommand::Scale {
+                monitor,
+                percent,
+                dry_run,
+            } => {
+                let prefix = if dry_run { "[DRY-RUN] " } else { "" };
+                let (label, applied) = monitor_set_scale(&monitor, percent, dry_run)?;
+                println!("{prefix}[OK] Set DPI scale to {applied}% on {label}");
+                Ok(())
+            }
+
+            MonitorCommand::Rotate {
+                monitor,
+                orientation,
+                dry_run,
+            } => {
+                let prefix = if dry_run { "[DRY-RUN] " } else { "" };
+                let (label, applied) = monitor_set_orientation(&monitor, orientation, dry_run)?;
+                println!("{prefix}[OK] Set orientation to {applied} on {label}");
+                Ok(())
+            }
+        },
+
+        Commands::Config { action } => match action {
+            ConfigCommand::Export { file, preset } => {
+                config_export(cfg_path, &file, preset.as_deref())?;
+                println!("[OK] Exported configuration to {}", file.display());
+                Ok(())
+            }
+
+            ConfigCommand::Import {
+                file,
+                replace,
+                remaps,
+            } => {
+                let mut remap_table = BTreeMap::new();
+                for pair in remaps {
+                    let (old_id, new_id) =
+                        pair.split_once('=')
+                            .ok_or_else(|| QssError::InvalidFormat {
+                                field: "remap",
+                                value: pair.clone(),
+                                expected: "OLD_ID=NEW_ID (e.g. OLD-1234#0=PHL-2F8B#0)",
+                            })?;
+                    remap_table.insert(old_id.trim().to_string(), new_id.trim().to_string());
+                }
+
+                let mode = if replace {
+                    ImportMode::Replace
+                } else {
+                    ImportMode::Merge
+                };
+                let (saved_path, count) = config_import(cfg_path, &file, mode, &remap_table)?;
+                println!(
+                    "[OK] Imported {count} preset(s) into {}",
+                    saved_path.display()
+                );
                 Ok(())
             }
         },
