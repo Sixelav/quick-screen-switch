@@ -94,6 +94,19 @@ pub struct ImportModalState {
     pub remap_table: BTreeMap<String, String>,
 }
 
+/// Deferred action waiting on the user's decision in the unsaved-changes confirmation modal.
+#[derive(Debug, Clone)]
+pub enum PendingUnsavedAction {
+    CloseWindow,
+    SelectPreset(String),
+    OpenPresetContextMenu {
+        key: String,
+        position: Point<Pixels>,
+    },
+    NewFromCurrent,
+    NewBlank,
+}
+
 pub struct EditorData {
     pub cfg: AppConfig,
     pub config_path: PathBuf,
@@ -126,10 +139,13 @@ pub struct EditorData {
     pub shelf_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub recent_drop_id: Option<String>,
 
-    /// Safety 15s confirmation modal & Import modal
+    /// Safety 15s confirmation modal, Import modal & Unsaved changes guard modal
     pub confirm_modal: Option<ConfirmRevertState>,
     pub next_confirm_gen: u64,
     pub import_modal: Option<ImportModalState>,
+    pub pending_unsaved_action: Option<PendingUnsavedAction>,
+    pub unsaved_close_error: Option<String>,
+    pub force_close_window: bool,
 }
 
 impl EditorData {
@@ -167,6 +183,9 @@ impl EditorData {
             confirm_modal: None,
             next_confirm_gen: 1,
             import_modal: None,
+            pending_unsaved_action: None,
+            unsaved_close_error: None,
+            force_close_window: false,
         };
 
         if start_new_from_current {

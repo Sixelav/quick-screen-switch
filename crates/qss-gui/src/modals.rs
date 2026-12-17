@@ -1,12 +1,14 @@
 use crate::app::QssGuiApp;
-use crate::state::{ConfirmRevertState, HotkeyRecordTarget, ImportModalState, OpenDropdown};
+use crate::state::{
+    ConfirmRevertState, HotkeyRecordTarget, ImportModalState, OpenDropdown, PendingUnsavedAction,
+};
 use crate::theme::{
     QssTheme, apple_dropdown_menu, apple_select_trigger, apple_switch, sync_gpui_component_theme,
 };
 use gpui::{
-    ClickEvent, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    ClickEvent, Context, ElementId, FontWeight, HighlightStyle, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Rgba, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledText, Window, div, px,
 };
 use qss_core::{
     HotkeySpec, ImportMode, LanguagePref, Locale, ThemePref, default_config_dir,
@@ -1408,6 +1410,233 @@ impl QssGuiApp {
                                         cx.notify();
                                     }))
                                     .child(s.import_confirm_btn),
+                            ),
+                    ),
+            )
+    }
+
+    /// Unsaved changes confirmation modal (`popup_quitter_modifications_non_sauvegard_es/code.html`).
+    pub fn render_unsaved_close_modal(
+        &self,
+        action: &PendingUnsavedAction,
+        t: QssTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let locale = self.data.locale();
+        let s = locale.strings();
+
+        let is_close = matches!(action, PendingUnsavedAction::CloseWindow);
+        let modal_title = if is_close {
+            s.unsaved_close_title
+        } else {
+            s.unsaved_switch_title
+        };
+        let desc_suffix = if is_close {
+            s.unsaved_close_desc_suffix
+        } else {
+            s.unsaved_switch_desc_suffix
+        };
+        let discard_label = if is_close {
+            s.unsaved_close_discard_btn
+        } else {
+            s.unsaved_switch_discard_btn
+        };
+
+        let raw_name = self.name_input.read(cx).value().to_string();
+        let preset_label = if !raw_name.trim().is_empty() {
+            raw_name.trim().to_string()
+        } else if !self.data.baseline_name.trim().is_empty() {
+            self.data.baseline_name.trim().to_string()
+        } else {
+            s.preset_name_placeholder.to_string()
+        };
+
+        let config_file = "config.toml";
+        let desc_full = format!(
+            "{}{}{}",
+            s.unsaved_close_desc_prefix, config_file, desc_suffix
+        );
+        let start = s.unsaved_close_desc_prefix.len();
+        let end = start + config_file.len();
+        let desc_styled = StyledText::new(desc_full).with_highlights([(
+            start..end,
+            HighlightStyle {
+                color: Some(t.text.into()),
+                font_weight: Some(FontWeight::MEDIUM),
+                ..Default::default()
+            },
+        )]);
+
+        let red_hover = Rgba { a: 0.15, ..t.red };
+        let error_msg = self.data.unsaved_close_error.clone();
+
+        let mut header_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .truncate()
+                            .child(preset_label),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(t.orange_bg)
+                            .text_color(t.orange)
+                            .child(s.unsaved_close_badge),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child(modal_title),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(t.muted)
+                    .child(desc_styled),
+            );
+
+        if let Some(err) = error_msg {
+            header_col = header_col.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(red_hover)
+                    .text_size(px(11.5))
+                    .text_color(t.red)
+                    .child(err),
+            );
+        }
+
+        div()
+            .id("unsaved-close-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(t.backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.cancel_unsaved_close_modal(cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(380.0))
+                    .rounded(px(16.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_2xl()
+                    .p(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(header_col)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .pt(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .id("unsaved-close-cancel-btn")
+                                            .flex_1()
+                                            .px(px(16.0))
+                                            .py(px(8.0))
+                                            .rounded(px(8.0))
+                                            .bg(t.grouped)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .cursor_pointer()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(move |st| st.bg(t.hover))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_unsaved_close_modal(cx);
+                                            }))
+                                            .child(s.cancel_btn),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("unsaved-close-save-btn")
+                                            .flex_1()
+                                            .px(px(16.0))
+                                            .py(px(8.0))
+                                            .rounded(px(8.0))
+                                            .bg(t.blue)
+                                            .cursor_pointer()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.on_blue)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(move |st| st.bg(t.blue_bright))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_and_continue_pending(window, cx);
+                                            }))
+                                            .child(s.save_btn),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("unsaved-close-discard-btn")
+                                    .w_full()
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.red)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(move |st| st.bg(red_hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.discard_and_continue_pending(window, cx);
+                                    }))
+                                    .child(discard_label),
                             ),
                     ),
             )

@@ -218,6 +218,16 @@ pub struct Strings {
     pub confirm_revert_btn: &'static str,
     pub confirm_keep_btn: &'static str,
 
+    // Unsaved changes guard modal (close & preset switch)
+    pub unsaved_close_badge: &'static str,
+    pub unsaved_close_title: &'static str,
+    pub unsaved_close_desc_prefix: &'static str,
+    pub unsaved_close_desc_suffix: &'static str,
+    pub unsaved_close_discard_btn: &'static str,
+    pub unsaved_switch_title: &'static str,
+    pub unsaved_switch_desc_suffix: &'static str,
+    pub unsaved_switch_discard_btn: &'static str,
+
     // System Tray & Dynamic Island Overlays
     pub tray_individual_screens: &'static str,
     pub tray_quick_screens_header: &'static str,
@@ -337,6 +347,15 @@ pub const STRINGS_FR: Strings = Strings {
     confirm_revert_btn: "Rétablir (Échap)",
     confirm_keep_btn: "Conserver (Entrée)",
 
+    unsaved_close_badge: "Non enregistré",
+    unsaved_close_title: "Quitter avec des modifications ?",
+    unsaved_close_desc_prefix: "Souhaitez-vous enregistrer vos changements dans ",
+    unsaved_close_desc_suffix: " avant de fermer ?",
+    unsaved_close_discard_btn: "Quitter sans enregistrer",
+    unsaved_switch_title: "Changer de preset ?",
+    unsaved_switch_desc_suffix: " avant de continuer ?",
+    unsaved_switch_discard_btn: "Continuer sans enregistrer",
+
     tray_individual_screens: "Écrans individuels",
     tray_quick_screens_header: "Écrans rapides (EDID)",
     tray_save_current: "Enregistrer l'affichage actuel...",
@@ -454,6 +473,15 @@ pub const STRINGS_EN: Strings = Strings {
     confirm_modal_hint: "If your screen is black, do not press anything: topology, refresh rates, HDR, DPI scale, and orientation will revert at 0 s.",
     confirm_revert_btn: "Revert (Esc)",
     confirm_keep_btn: "Keep changes (Enter)",
+
+    unsaved_close_badge: "Unsaved",
+    unsaved_close_title: "Quit with unsaved changes?",
+    unsaved_close_desc_prefix: "Would you like to save your changes to ",
+    unsaved_close_desc_suffix: " before closing?",
+    unsaved_close_discard_btn: "Quit without saving",
+    unsaved_switch_title: "Switch preset?",
+    unsaved_switch_desc_suffix: " before continuing?",
+    unsaved_switch_discard_btn: "Continue without saving",
 
     tray_individual_screens: "Individual displays",
     tray_quick_screens_header: "Quick displays (EDID)",

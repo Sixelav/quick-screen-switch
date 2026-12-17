@@ -5389,7 +5389,7 @@ dependencies = [
 
 [[package]]
 name = "qss-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "qss-core",
@@ -5398,7 +5398,7 @@ dependencies = [
 
 [[package]]
 name = "qss-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5410,7 +5410,7 @@ dependencies = [
 
 [[package]]
 name = "qss-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gpui-kit",
  "qss-core",
@@ -5421,7 +5421,7 @@ dependencies = [
 
 [[package]]
 name = "qss-tray"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "qss-core",
  "windows 0.61.3",

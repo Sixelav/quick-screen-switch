@@ -1,4 +1,6 @@
-use crate::state::{EditorData, HotkeyRecordTarget, OpenDropdown, PresetContextMenu};
+use crate::state::{
+    EditorData, HotkeyRecordTarget, OpenDropdown, PendingUnsavedAction, PresetContextMenu,
+};
 use crate::theme::{QssTheme, apple_switch, sync_gpui_component_theme};
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
@@ -36,10 +38,112 @@ impl QssGuiApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let weak_self = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(entity) = weak_self.upgrade() else {
+                return true;
+            };
+            entity.update(cx, |this, cx| this.handle_window_should_close(window, cx))
+        });
+
         Self {
             data,
             name_input,
             focus_handle,
+        }
+    }
+
+    pub fn handle_window_should_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.data.force_close_window {
+            return true;
+        }
+        if self.data.confirm_modal.is_some() {
+            self.data.revert_display_changes();
+        }
+        !self.prompt_unsaved_action(PendingUnsavedAction::CloseWindow, window, cx)
+    }
+
+    fn prompt_unsaved_action(
+        &mut self,
+        action: PendingUnsavedAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let cur_name = self.name_input.read(cx).value().to_string();
+        if self.data.is_dirty(&cur_name) {
+            self.data.settings_open = false;
+            self.data.open_dropdown = None;
+            self.data.new_preset_popover_open = false;
+            self.data.preset_context_menu = None;
+            self.data.recording_hotkey = None;
+            self.data.pending_unsaved_action = Some(action);
+            self.data.unsaved_close_error = None;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn execute_pending_unsaved_action(
+        &mut self,
+        action: PendingUnsavedAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PendingUnsavedAction::CloseWindow => {
+                self.data.force_close_window = true;
+                window.remove_window();
+                cx.quit();
+            }
+            PendingUnsavedAction::SelectPreset(key) => {
+                self.select_preset_now(&key, window, cx);
+            }
+            PendingUnsavedAction::OpenPresetContextMenu { key, position } => {
+                self.open_preset_context_menu_now(&key, position, window, cx);
+            }
+            PendingUnsavedAction::NewFromCurrent => {
+                self.create_new_from_current_now(window, cx);
+            }
+            PendingUnsavedAction::NewBlank => {
+                self.create_new_blank_now(window, cx);
+            }
+        }
+    }
+
+    pub fn cancel_unsaved_close_modal(&mut self, cx: &mut Context<Self>) {
+        self.data.pending_unsaved_action = None;
+        self.data.unsaved_close_error = None;
+        cx.notify();
+    }
+
+    pub fn discard_and_continue_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.data.pending_unsaved_action.take() else {
+            return;
+        };
+        self.data.unsaved_close_error = None;
+        self.execute_pending_unsaved_action(action, window, cx);
+    }
+
+    pub fn save_and_continue_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.save_current_draft(window, cx) {
+            let Some(action) = self.data.pending_unsaved_action.take() else {
+                return;
+            };
+            self.data.unsaved_close_error = None;
+            self.execute_pending_unsaved_action(action, window, cx);
+        } else {
+            self.data.unsaved_close_error = self
+                .data
+                .status_message
+                .as_ref()
+                .map(|(msg, _)| msg.clone());
+            cx.notify();
         }
     }
 
@@ -56,6 +160,20 @@ impl QssGuiApp {
     }
 
     pub fn select_preset(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.data.selected_preset_key.as_deref() == Some(key) {
+            return;
+        }
+        if self.prompt_unsaved_action(
+            PendingUnsavedAction::SelectPreset(key.to_string()),
+            window,
+            cx,
+        ) {
+            return;
+        }
+        self.select_preset_now(key, window, cx);
+    }
+
+    fn select_preset_now(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.data.select_saved_preset(key);
         self.data.status_message = None;
         self.sync_inputs_from_draft(key, window, cx);
@@ -63,6 +181,13 @@ impl QssGuiApp {
     }
 
     pub fn create_new_from_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_unsaved_action(PendingUnsavedAction::NewFromCurrent, window, cx) {
+            return;
+        }
+        self.create_new_from_current_now(window, cx);
+    }
+
+    fn create_new_from_current_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.data.start_new_preset_from_current();
         self.data.status_message = None;
         let bname = self.data.baseline_name.clone();
@@ -71,6 +196,13 @@ impl QssGuiApp {
     }
 
     pub fn create_new_blank(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_unsaved_action(PendingUnsavedAction::NewBlank, window, cx) {
+            return;
+        }
+        self.create_new_blank_now(window, cx);
+    }
+
+    fn create_new_blank_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.data.start_new_blank_preset();
         self.data.status_message = None;
         let bname = self.data.baseline_name.clone();
@@ -86,8 +218,30 @@ impl QssGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.data.selected_preset_key.as_deref() != Some(key)
+            && self.prompt_unsaved_action(
+                PendingUnsavedAction::OpenPresetContextMenu {
+                    key: key.to_string(),
+                    position,
+                },
+                window,
+                cx,
+            )
+        {
+            return;
+        }
+        self.open_preset_context_menu_now(key, position, window, cx);
+    }
+
+    fn open_preset_context_menu_now(
+        &mut self,
+        key: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.data.selected_preset_key.as_deref() != Some(key) {
-            self.select_preset(key, window, cx);
+            self.select_preset_now(key, window, cx);
         }
         self.data.preset_context_menu = Some(PresetContextMenu {
             preset_key: key.to_string(),
@@ -342,6 +496,20 @@ impl QssGuiApp {
                 "enter" => {
                     self.data.confirm_keep_display_changes();
                     cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 1b. Unsaved changes confirmation modal (`Esc` = Cancel, `Enter` = Save & Continue)
+        if self.data.pending_unsaved_action.is_some() {
+            match key_lower.as_str() {
+                "escape" => {
+                    self.cancel_unsaved_close_modal(cx);
+                }
+                "enter" => {
+                    self.save_and_continue_pending(window, cx);
                 }
                 _ => {}
             }
@@ -888,6 +1056,9 @@ impl Render for QssGuiApp {
         }
         if let Some(confirm_modal) = self.data.confirm_modal.clone() {
             root = root.child(self.render_confirm_15s_modal(&confirm_modal, t, cx));
+        }
+        if let Some(pending_action) = self.data.pending_unsaved_action.clone() {
+            root = root.child(self.render_unsaved_close_modal(&pending_action, t, cx));
         }
 
         root
