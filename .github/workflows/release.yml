@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing Git tag to build & publish (e.g. v0.2.0)"
+        description: "Existing Git tag to build & publish (e.g. v0.3.0)"
         required: true
         type: string
 
@@ -26,6 +26,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -49,14 +50,17 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $pkgName = "quick-screen-switch-$tag-windows-x64"
+          $pkgName = "virevent-$tag-windows-x64"
           $stageDir = "target/dist/$pkgName"
 
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-          Copy-Item "target/release/qss.exe" $stageDir
-          Copy-Item "target/release/qss-tray.exe" $stageDir
-          Copy-Item "target/release/qss-gui.exe" $stageDir
+          Copy-Item "target/release/virevent.exe" $stageDir
+          Copy-Item "target/release/virevent-tray.exe" $stageDir
+          Copy-Item "target/release/virevent-gui.exe" $stageDir
           Copy-Item "README.md" $stageDir
+          if (Test-Path "CHANGELOG.md") {
+            Copy-Item "CHANGELOG.md" $stageDir
+          }
           Copy-Item "LICENSE" $stageDir
           Copy-Item "SECURITY.md" $stageDir
 
@@ -90,31 +94,59 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "zip_path=target/dist/$pkgName.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-      - name: Write release notes header
+      - name: Extract release changelog
         shell: pwsh
         run: |
           $tag = "${{ steps.package.outputs.tag }}"
-          @"
-          ## Quick Screen Switch `$tag` (Windows 10 / 11 x64)
+          $ver = $tag.TrimStart("v")
+          $body = ""
 
-          ### Included Binaries (Portable ZIP — No Admin Rights Required)
-          - **`qss-tray.exe`** — Ultra-lightweight pure-Win32 System Tray agent (~2–3 MB RAM, 0% CPU idle), Direct2D Control Center popover, global `RegisterHotKey` shortcuts, and 8-second clickable safety `Undo` pill.
-          - **`qss-gui.exe`** — On-demand GPU-accelerated 2D Visual Preset Editor (GPUI, FR/EN, Dark & Light themes, 360° magnetic Drag & Drop + Standby display shelf, 6s Identify OSD pills, 15s anti-black-screen confirmation modal, `.toml` Import/Export with Hardware Remapping).
-          - **`qss.exe`** — Fast CLI automation engine for scripts, Stream Deck, and AutoHotkey.
+          if (Test-Path "CHANGELOG.md") {
+            $lines = Get-Content -Encoding utf8 "CHANGELOG.md"
+            $escapedVer = [regex]::Escape($ver)
+            $escapedTag = [regex]::Escape($tag)
+            $headerPattern = "^##\s+\[?(?:$escapedVer|$escapedTag)\]?(?:\s|$|-)"
 
-          ### Quick Start
-          1. Download and extract **`quick-screen-switch-$tag-windows-x64.zip`** into any folder.
-          2. Launch **`qss-tray.exe`** (background tray icon & hotkeys) or **`qss-gui.exe`** (visual 2D preset editor).
-          3. *(Note on Windows SmartScreen)*: Because these open-source binaries are not yet signed with a commercial EV Authenticode certificate, Windows Defender SmartScreen may show a blue prompt on first launch (*More info* → *Run anyway*). You can verify binary integrity against `SHA256SUMS.txt`.
-          "@ | Set-Content -Encoding utf8NoBOM "target/dist/RELEASE_NOTES.md"
+            $capturing = $false
+            $captured = [System.Collections.Generic.List[string]]::new()
+            foreach ($line in $lines) {
+              if (-not $capturing) {
+                if ($line -match $headerPattern) {
+                  $capturing = $true
+                }
+              } else {
+                if ($line -match "^##\s+") {
+                  break
+                }
+                $captured.Add($line)
+              }
+            }
+            $body = ($captured -join "`n").Trim()
+          }
+
+          # Fallback: if CHANGELOG.md had no matching section, build clean bullet points from commit subjects (no hashes or commit links)
+          if ([string]::IsNullOrWhiteSpace($body)) {
+            $prevTag = git describe --tags --abbrev=0 "$tag^" 2>$null
+            $range = if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prevTag)) { "$prevTag..$tag" } else { $tag }
+            $subjects = git log $range --no-merges --pretty=format:"%s"
+            $items = foreach ($s in $subjects) {
+              $clean = ($s -replace "^[a-z]+(?:\([^)]+\))?!?:\s*", "").Trim()
+              if (-not [string]::IsNullOrWhiteSpace($clean)) {
+                "- " + $clean.Substring(0, 1).ToUpper() + $clean.Substring(1)
+              }
+            }
+            $body = ($items -join "`n").Trim()
+          }
+
+          $body | Set-Content -Encoding utf8NoBOM "target/dist/RELEASE_NOTES.md"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.package.outputs.tag }}
-          name: "Quick Screen Switch ${{ steps.package.outputs.tag }}"
+          name: ${{ steps.package.outputs.tag }}
           body_path: target/dist/RELEASE_NOTES.md
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             ${{ steps.package.outputs.zip_path }}
             target/dist/SHA256SUMS.txt

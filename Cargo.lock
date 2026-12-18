@@ -5388,47 +5388,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qss-cli"
-version = "0.2.1"
-dependencies = [
- "clap",
- "qss-core",
- "serde_json",
-]
-
-[[package]]
-name = "qss-core"
-version = "0.2.1"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "toml 0.8.23",
- "windows 0.61.3",
- "windows-numerics 0.2.0",
-]
-
-[[package]]
-name = "qss-gui"
-version = "0.2.1"
-dependencies = [
- "gpui-kit",
- "qss-core",
- "rfd",
- "toml 0.8.23",
- "windows 0.61.3",
-]
-
-[[package]]
-name = "qss-tray"
-version = "0.2.1"
-dependencies = [
- "qss-core",
- "windows 0.61.3",
- "windows-numerics 0.2.0",
-]
-
-[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7340,6 +7299,47 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "virevent-cli"
+version = "0.3.0"
+dependencies = [
+ "clap",
+ "serde_json",
+ "virevent-core",
+]
+
+[[package]]
+name = "virevent-core"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+ "windows 0.61.3",
+ "windows-numerics 0.2.0",
+]
+
+[[package]]
+name = "virevent-gui"
+version = "0.3.0"
+dependencies = [
+ "gpui-kit",
+ "rfd",
+ "toml 0.8.23",
+ "virevent-core",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "virevent-tray"
+version = "0.3.0"
+dependencies = [
+ "virevent-core",
+ "windows 0.61.3",
+ "windows-numerics 0.2.0",
+]
 
 [[package]]
 name = "vswhom"

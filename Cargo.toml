@@ -1,17 +1,17 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/qss-core",
-    "crates/qss-cli",
-    "crates/qss-tray",
-    "crates/qss-gui",
+    "crates/virevent-core",
+    "crates/virevent-cli",
+    "crates/virevent-tray",
+    "crates/virevent-gui",
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/Sixelav/quick-screen-switch"
+repository = "https://github.com/Sixelav/virevent"
 authors = ["Alexis"]
 
 [workspace.dependencies]
